@@ -18,6 +18,7 @@ def _feeder() -> tuple[PulsePerceptionFeeding, list[tuple[str, float]]]:
     feeder._shake_owed = {}
     feeder._moved_until = {}
     feeder._gates = {}
+    feeder._landing = {}
     feeder._classification_ready = lambda cfg: False
     feeder._exitStep = lambda channel, state, cfg: SimpleNamespace(kind="push", deg=2.0, why=None)
     feeder._move = lambda label, channel, stepper, deg, pause, cfg, enforce_min=True, backwards=False: moves.append((label, round(deg, 2))) or True
