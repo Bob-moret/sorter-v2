@@ -57,6 +57,17 @@ def _miscBinSetting() -> Optional[tuple[int, int]]:
     return layer - 1, number - 1
 
 
+def isMiscBin(layer_index: int, sections, section_index: int, bin_index: int) -> bool:
+    """Whether (layer, section, bin) is the bin MISC_BIN names; ``sections`` is
+    that layer's sections, each sized by len(). For the bin assignment routes,
+    so no category is ever written into the misc bin."""
+    setting = _miscBinSetting()
+    if setting is None or setting[0] != layer_index:
+        return False
+    number = sum(len(s) for s in list(sections)[:section_index]) + bin_index
+    return number == setting[1]
+
+
 def _allowMultiCategoryBins() -> bool:
     try:
         from toml_config import getBinAssignmentConfig
@@ -96,6 +107,7 @@ class Positioning(BaseState):
         self._phase: str = "init"
         self._target_address: BinAddress | None = None
         self._door_servo_index: int | None = None
+        self._wait_all_doors = False
         self._doors_wait_since: float | None = None
         self._state_entered_at: float = 0.0
         self._moving_started_at: float = 0.0
@@ -152,6 +164,15 @@ class Positioning(BaseState):
                 # chute to the misc bottom bin (open every usable door so it
                 # falls straight through). Never claims a bin, never raises a
                 # no-bin incident.
+                misc_bin = self._miscBinAddress()
+                if misc_bin is not None and not self._exceedsLayerMaxDimension(
+                    piece, misc_bin.layer_index
+                ):
+                    self.logger.info(
+                        f"Positioning: piece {piece.uuid} is too big "
+                        f"({piece.max_dimension_mm}mm) — to the MISC_BIN bin"
+                    )
+                    return self._aimAtBin(piece, misc_bin, MISC_CATEGORY)
                 self.logger.info(
                     f"Positioning: piece {piece.uuid} is too big "
                     f"({piece.max_dimension_mm}mm) — passthrough to misc bottom bin"
@@ -260,6 +281,12 @@ class Positioning(BaseState):
                 ):
                     self._setOccupancyState("positioning.no_bin_incident")
                     return DistributionState.IDLE
+                misc_bin = self._miscBinAddress()
+                if misc_bin is not None:
+                    self.logger.warning(
+                        f"Positioning: no bin for category {category_id} — to the MISC_BIN bin"
+                    )
+                    return self._aimAtBin(piece, misc_bin, category_id)
                 # Pass-through: no bin available for this category. Open
                 # every usable layer door so the piece falls straight
                 # through to the bottom tray. Finalize the piece record
@@ -285,6 +312,17 @@ class Positioning(BaseState):
                 # large for that bin's layer. Reroute it to the misc bottom bin
                 # (center-of-chute passthrough) and mark why.
                 layer_max = self._layerMaxDimensionMm(address.layer_index)
+                misc_bin = self._miscBinAddress()
+                if misc_bin is not None and not self._exceedsLayerMaxDimension(
+                    piece, misc_bin.layer_index
+                ):
+                    self.logger.info(
+                        f"Positioning: piece {piece.uuid} ({piece.max_dimension_mm}mm) exceeds "
+                        f"layer {address.layer_index} limit ({layer_max}mm) — to the MISC_BIN bin"
+                    )
+                    piece.too_big_for_layer = True
+                    piece.intended_layer_index = address.layer_index
+                    return self._aimAtBin(piece, misc_bin, MISC_CATEGORY)
                 self.logger.info(
                     f"Positioning: piece {piece.uuid} ({piece.max_dimension_mm}mm) exceeds "
                     f"layer {address.layer_index} limit ({layer_max}mm) — passthrough to misc bottom bin"
@@ -303,60 +341,7 @@ class Positioning(BaseState):
                 self._setOccupancyState("positioning.passthrough_too_big_for_layer")
                 return DistributionState.READY
 
-            self.logger.info(
-                f"Positioning: moving to bin at layer={address.layer_index}, section={address.section_index}, bin={address.bin_index}"
-            )
-            if not self._selectDoor(address.layer_index):
-                self.logger.warning(
-                    f"Positioning: layer {address.layer_index} is unavailable for distribution, retrying with remaining layers"
-                )
-                # If every layer is now blocked AND the root cause is that
-                # every configured servo is offline, this is the fatal
-                # servo-bus case: the controller can no longer dispense
-                # anything. Pause + red banner.
-                usable_count = sum(
-                    1
-                    for li, layer in enumerate(self.layout.layers)
-                    if getattr(layer, "enabled", True) and li not in self._blocked_layers
-                )
-                if usable_count == 0 and self._allEnabledLayersServoOffline():
-                    self._raiseServoBusOfflineAlert(
-                        "no layer servo responded during door selection"
-                    )
-                return DistributionState.IDLE
-
-            piece.stage = PieceStage.distributing
-            piece.distributing_at = time.time()
-            piece.distribution_target_selected_at = piece.distributing_at
-            piece.category_id = category_id
-            piece.destination_bin = (
-                address.layer_index,
-                address.section_index,
-                address.bin_index,
-            )
-            piece.updated_at = time.time()
-            self._piece = piece
-            self.event_queue.put(knownObjectToEvent(piece))
-
-            if not self.gc.disable_servos:
-                self._door_servo_index = address.layer_index
-            self._target_address = address
-            if self.chute.positionCheckDue():
-                self._startPositionCheck()
-                return None
-            self._startChuteMove()
-            # Re-read the clock: `now` was taken at the top of step(), and the
-            # init phase above (bin lookup, servo selection, the move command
-            # itself) can block for seconds on the serial bus or a disk stall,
-            # which is not part of the move.
-            now = time.monotonic()
-            self._moving_started_at = now
-            init_ms = (now - self._state_entered_at) * 1000
-            if self.gc.disable_servos:
-                self.logger.info(f"Positioning: init phase took {init_ms:.0f}ms, now waiting for chute")
-            else:
-                self.logger.info(f"Positioning: init phase took {init_ms:.0f}ms, now waiting for servo+chute")
-            return None
+            return self._aimAtBin(piece, address, category_id)
 
         if self._phase == "start_chute":
             if self.chute.stepper.stopped:
@@ -385,6 +370,8 @@ class Positioning(BaseState):
             servo_stopped = self._isDoorServoStopped()
             if not chute_stopped or not servo_stopped:
                 return None
+            if self._wait_all_doors and not self._doorsStopped(now):
+                return None
             self.shared.set_chute_motion(False, target_bin=self._target_address)
             if self._piece is not None and self._piece.distribution_positioned_at is None:
                 self._piece.distribution_positioned_at = time.time()
@@ -396,6 +383,92 @@ class Positioning(BaseState):
                 self.logger.info(f"Positioning: complete (servo+chute={move_ms:.0f}ms, total={total_ms:.0f}ms)")
             return DistributionState.READY
 
+        return None
+
+    def _doorFixedShut(self, layer_index: int) -> bool:
+        """A bottom layer whose door servo cannot move (offline or not
+        calibrated) is taken to hold its door shut, so a piece aimed at any of
+        its bins lands there once every door above it is open. Only the lowest
+        enabled layer: below any other layer a broken door could be open."""
+        if self.gc.disable_servos or self._isLayerUsable(layer_index):
+            return False
+        if any(
+            getattr(layer, "enabled", True)
+            for layer in self.layout.layers[layer_index + 1 :]
+        ):
+            return False
+        # The doors above must be able to open, or the piece would land in
+        # one of their bins instead (e.g. the whole servo bus is offline).
+        return all(
+            self._isLayerUsable(i)
+            for i, layer in enumerate(self.layout.layers[:layer_index])
+            if getattr(layer, "enabled", True)
+        )
+
+    def _aimAtBin(self, piece, address: BinAddress, category_id: str):
+        """Set the doors for ``address``, aim the chute at it and wait in the
+        'moving' phase until chute and doors have stopped. Every bin, the
+        MISC_BIN bin included, goes this one way."""
+        self.logger.info(
+            f"Positioning: moving to bin at layer={address.layer_index}, section={address.section_index}, bin={address.bin_index}"
+        )
+        fixed_shut = self._doorFixedShut(address.layer_index)
+        if fixed_shut:
+            # Its own door cannot move: open every door above it and let the
+            # piece land on the shut one.
+            self._openAllDoorsForPassthrough()
+        elif not self._selectDoor(address.layer_index):
+            self.logger.warning(
+                f"Positioning: layer {address.layer_index} is unavailable for distribution, retrying with remaining layers"
+            )
+            # If every layer is now blocked AND the root cause is that
+            # every configured servo is offline, this is the fatal
+            # servo-bus case: the controller can no longer dispense
+            # anything. Pause + red banner.
+            usable_count = sum(
+                1
+                for li, layer in enumerate(self.layout.layers)
+                if getattr(layer, "enabled", True) and li not in self._blocked_layers
+            )
+            if usable_count == 0 and self._allEnabledLayersServoOffline():
+                self._raiseServoBusOfflineAlert(
+                    "no layer servo responded during door selection"
+                )
+            return DistributionState.IDLE
+
+        piece.stage = PieceStage.distributing
+        piece.distributing_at = time.time()
+        piece.distribution_target_selected_at = piece.distributing_at
+        piece.category_id = category_id
+        piece.destination_bin = (
+            address.layer_index,
+            address.section_index,
+            address.bin_index,
+        )
+        piece.updated_at = time.time()
+        self._piece = piece
+        self.event_queue.put(knownObjectToEvent(piece))
+
+        if not self.gc.disable_servos and not fixed_shut:
+            self._door_servo_index = address.layer_index
+        # With the doors above opened instead, wait for all of them.
+        self._wait_all_doors = fixed_shut
+        self._target_address = address
+        if self.chute.positionCheckDue():
+            self._startPositionCheck()
+            return None
+        self._startChuteMove()
+        # Re-read the clock: `now` was taken at the top of step(), and the
+        # init phase above (bin lookup, servo selection, the move command
+        # itself) can block for seconds on the serial bus or a disk stall,
+        # which is not part of the move.
+        now = time.monotonic()
+        self._moving_started_at = now
+        init_ms = (now - self._state_entered_at) * 1000
+        if self.gc.disable_servos:
+            self.logger.info(f"Positioning: init phase took {init_ms:.0f}ms, now waiting for chute")
+        else:
+            self.logger.info(f"Positioning: init phase took {init_ms:.0f}ms, now waiting for servo+chute")
         return None
 
     def _startPositionCheck(self) -> None:
@@ -438,6 +511,7 @@ class Positioning(BaseState):
         self._phase = "init"
         self._target_address = None
         self._door_servo_index = None
+        self._wait_all_doors = False
         self._state_entered_at = 0.0
         self._moving_started_at = 0.0
         self._piece = None
@@ -863,7 +937,10 @@ class Positioning(BaseState):
                     if (
                         getattr(layer, "enabled", True)
                         and getattr(section, "enabled", True)
-                        and self._isLayerUsable(layer_idx)
+                        and (
+                            self._isLayerUsable(layer_idx)
+                            or self._doorFixedShut(layer_idx)
+                        )
                         and self.chute.isBinReachable(candidate)
                     ):
                         address = candidate
@@ -922,7 +999,7 @@ class Positioning(BaseState):
                 skipped.append(f"layer{layer_idx}=disabled")
                 continue
             enabled_layers += 1
-            if not self._isLayerUsable(layer_idx):
+            if not self._isLayerUsable(layer_idx) and not self._doorFixedShut(layer_idx):
                 blocked_layer_idxs.append(layer_idx)
                 continue
 

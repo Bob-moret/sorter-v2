@@ -10,7 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from subsystems.distribution.chute import BinAddress
-from subsystems.distribution.positioning import Positioning
+from subsystems.distribution.positioning import Positioning, isMiscBin
 from subsystems.shared_variables import SharedVariables
 from sorting_profile import MISC_CATEGORY
 
@@ -121,3 +121,91 @@ def test_an_unreadable_setting_is_ignored(monkeypatch, raw: str) -> None:
     monkeypatch.setenv("MISC_BIN", raw)
     positioning = _mkPositioning(_sixByThree())
     assert positioning._findOrAssignBinForCategory(MISC_CATEGORY) == (None, False)
+
+
+# A bottom layer whose door servo cannot move (dodgysorter: layer 3's servo is
+# broken, its door stays shut): MISC_BIN may name a bin there. The doors above
+# open and the chute aims at the bin, so the piece lands on the shut door.
+
+
+def _threeLayers(bottom_usable: bool, bottom_enabled_below: bool = False) -> Positioning:
+    positioning = _mkPositioning(_sixByThree())
+    layer = positioning.layout.layers[0]
+    bottom = SimpleNamespace(
+        enabled=True,
+        max_dimension_mm=None,
+        max_pieces_per_bin=None,
+        sections=[SimpleNamespace(enabled=True, bins=[_bin("taken"), _bin("taken")]) for _ in range(6)],
+    )
+    below = SimpleNamespace(enabled=bottom_enabled_below, max_dimension_mm=None, max_pieces_per_bin=None, sections=[])
+    positioning.layout.layers = [layer, layer, bottom, below]
+    opened: list[int] = []
+
+    class _Servo:
+        def __init__(self, i: int) -> None:
+            self.i = i
+            self.stopped = True
+            self.available = True
+
+        def open(self) -> bool:
+            opened.append(self.i)
+            return True
+
+        def close(self) -> bool:
+            return True
+
+    positioning.irl.servos = [_Servo(i) for i in range(4)]
+    positioning._isLayerUsable = lambda li: li < 2 or (li == 2 and bottom_usable)  # type: ignore[method-assign]
+    positioning.opened = opened  # type: ignore[attr-defined]
+    return positioning
+
+
+def test_misc_bin_on_a_bottom_layer_whose_door_cannot_move(monkeypatch) -> None:
+    monkeypatch.setenv("MISC_BIN", "3,12")
+    positioning = _threeLayers(bottom_usable=False)
+    assert positioning._findOrAssignBinForCategory(MISC_CATEGORY) == (BinAddress(2, 5, 1), False)
+
+
+def test_misc_bin_on_a_stuck_layer_with_a_layer_below_is_not_used(monkeypatch) -> None:
+    monkeypatch.setenv("MISC_BIN", "3,12")
+    positioning = _threeLayers(bottom_usable=False, bottom_enabled_below=True)
+    assert positioning._findOrAssignBinForCategory(MISC_CATEGORY) == (None, False)
+
+
+def test_aiming_at_a_shut_door_opens_the_doors_above_and_waits_for_them(monkeypatch) -> None:
+    monkeypatch.setenv("MISC_BIN", "3,12")
+    positioning = _threeLayers(bottom_usable=False)
+    piece = SimpleNamespace(uuid="p1", stage=None, category_id=None, destination_bin=None,
+                            distribution_motion_started_at=None)
+    with patch("subsystems.distribution.positioning.knownObjectToEvent", lambda p: p):
+        assert positioning._aimAtBin(piece, BinAddress(2, 5, 1), MISC_CATEGORY) is None
+    assert positioning.opened == [0, 1]
+    assert piece.destination_bin == (2, 5, 1)
+    assert piece.category_id == MISC_CATEGORY
+    assert positioning._door_servo_index is None
+    assert positioning._wait_all_doors is True
+    assert positioning._phase == "moving"
+
+
+def test_is_misc_bin_counts_across_sections(monkeypatch) -> None:
+    monkeypatch.setenv("MISC_BIN", "3,12")
+    sections = [[0, 0]] * 6
+    assert isMiscBin(2, sections, 5, 1)
+    assert not isMiscBin(2, sections, 5, 0)
+    assert not isMiscBin(1, sections, 5, 1)
+    monkeypatch.delenv("MISC_BIN")
+    assert not isMiscBin(2, sections, 5, 1)
+
+
+def test_a_category_can_use_a_bottom_layer_whose_door_cannot_move(monkeypatch) -> None:
+    monkeypatch.delenv("MISC_BIN", raising=False)
+    positioning = _threeLayers(bottom_usable=False)
+    positioning.layout.layers[2].sections[0].bins[0].category_ids = ["cat_low"]
+    assert positioning._findOrAssignBinForCategory("cat_low") == (BinAddress(2, 0, 0), False)
+
+
+def test_a_shut_bottom_door_is_not_trusted_when_a_door_above_cannot_open(monkeypatch) -> None:
+    monkeypatch.delenv("MISC_BIN", raising=False)
+    positioning = _threeLayers(bottom_usable=False)
+    positioning._isLayerUsable = lambda li: li == 0  # type: ignore[method-assign]
+    assert positioning._doorFixedShut(2) is False

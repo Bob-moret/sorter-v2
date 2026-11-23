@@ -416,6 +416,11 @@ class PulsePerceptionFeeding(BaseState):
             if self._move(f"{label}_exit_shake", channel, stepper, owed, cfg.exit_pulse_pause_ms, cfg, enforce_min=False):
                 del self._shake_owed[channel]
             return
+        if action in (Action.FREEZE, Action.PRECISE) and hidden_cap is None:
+            stage = self._fastToExitDeg(channel, state, cfg)
+            if stage is not None:
+                self._move(f"{label}_stage", channel, stepper, stage, cfg.greedy_pulse_pause_ms, cfg, enforce_min=False)
+                return
         if action == Action.ADVANCE:
             # Free advance pulse, but never push the most-forward piece off the
             # edge into the exit zone: cap the move to its forward clearance to
@@ -484,6 +489,30 @@ class PulsePerceptionFeeding(BaseState):
             if channel in self._gates:
                 self._gates[channel].notePush(lead)
         # IDLE / FREEZE: no move.
+
+    def _fastToExitDeg(self, channel: int, state, cfg: PulsePerceptionConfig) -> float | None:
+        """How far one quick move carries the lead piece toward the exit's
+        fall-off zone, stopping ch<N>_fast_to_exit_standoff_deg short of it, and
+        never so far that the piece behind comes within the exit move margin of
+        that stop. None when off, when the lead is already that close, or while
+        the newest picture predates the last move (it would show the old gap)."""
+        standoff = float(getattr(cfg, f"ch{channel}_fast_to_exit_standoff_deg", 0.0) or 0.0)
+        if standoff <= 0:
+            return None
+        pieces = getattr(state, "pieces", ()) or ()
+        if not pieces:
+            return None
+        if float(getattr(state, "ts", 0.0) or 0.0) < getattr(self, "_moved_until", {}).get(channel, 0.0):
+            return None
+        deg = float(pieces[0].com_forward_to_exit_deg) - standoff
+        if len(pieces) > 1:
+            deg = min(
+                deg,
+                float(pieces[1].com_forward_to_exit_deg) - standoff - cfg.exit_move_margin_deg,
+            )
+        if deg < max(cfg.min_move_output_deg, cfg.exit_pulse_output_deg):
+            return None
+        return deg
 
     def _exitStep(self, channel: int, state, cfg: PulsePerceptionConfig) -> ExitStep | None:
         """The exit's next move: a push, or with the lead in the opening and the

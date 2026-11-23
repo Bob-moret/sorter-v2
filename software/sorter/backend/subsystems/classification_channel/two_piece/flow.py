@@ -154,6 +154,13 @@ _RELINK_TURNED_DEG = 120.0
 # Two ids this close are one piece (a tracker double), not two pieces.
 _SAME_PIECE_DEG = 8.0
 
+# The drop zone must read clear this long before the classification channel
+# tells the feeder it is ready. A piece that has just landed can be missing
+# from a frame or two (motion blur, a weak detection in dim light); without
+# this the gate flickers ready for that frame and C3 pushes the next piece on
+# top of it: a double feed.
+_DROP_CLEAR_CONFIRM_S = 0.3
+
 # A second piece that lands while the channel is turning the last one off the
 # drop zone came in unasked: the feeder only adds a piece while the channel
 # stands still with the drop zone clear. Seen this long, it and the piece it
@@ -585,7 +592,15 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         # The classification channel OWNS the feeder admission gate. Ready only
         # when we are idle between cycles (not mid-rotation) AND the drop zone is
         # clear AND the platter has settled — i.e. "rotation complete, drop empty".
-        ready = self._phase == _Phase.WAITING and (not state.in_drop) and stopped
+        if state.in_drop:
+            self._drop_clear_since = None
+        elif getattr(self, "_drop_clear_since", None) is None:
+            self._drop_clear_since = now
+        drop_clear = (
+            not state.in_drop
+            and now - self._drop_clear_since >= _DROP_CLEAR_CONFIRM_S
+        )
+        ready = self._phase == _Phase.WAITING and drop_clear and stopped
         self.setClassificationReady(ready, "waiting + drop clear + stopped")
         if not ready:
             self._ready_since = None

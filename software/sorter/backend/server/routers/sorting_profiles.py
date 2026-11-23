@@ -128,13 +128,17 @@ def _preassign_bins_from_rules(artifact: dict[str, Any]) -> int:
     if not rule_ids:
         return 0
 
+    from subsystems.distribution.positioning import isMiscBin
+
     categories = _current_bin_categories()
     assigned = 0
-    for layer in categories:
-        for section in layer:
-            for bin_categories in section:
+    for li, layer in enumerate(categories):
+        for si, section in enumerate(layer):
+            for bi, bin_categories in enumerate(section):
                 if assigned >= len(rule_ids):
                     continue
+                if isMiscBin(li, layer, si, bi):
+                    continue  # MISC_BIN: never given a category
                 bin_categories.clear()
                 bin_categories.append(rule_ids[assigned])
                 assigned += 1

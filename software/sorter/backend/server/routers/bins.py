@@ -278,6 +278,7 @@ def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, An
     flags = _current_not_in_inventory()
     current = _current_bin_categories()
     layout_config = getBinLayout()
+    from subsystems.distribution.positioning import isMiscBin
 
     def _pool_targets(want_nii: bool) -> list[tuple[int, int, int]]:
         out: list[tuple[int, int, int]] = []
@@ -289,6 +290,8 @@ def auto_assign_bins(*, overlap: bool, window_days: float = 7.0) -> dict[str, An
                 if si < len(section_flags) and not section_flags[si]:
                     continue
                 for bi in range(len(section)):
+                    if isMiscBin(li, layer.sections, si, bi):
+                        continue  # MISC_BIN: never given a category
                     if bool(flags[li][si][bi]) == want_nii:
                         out.append((li, si, bi))
         # Bottom layers first (they hold the larger bins), then section/bin order.
