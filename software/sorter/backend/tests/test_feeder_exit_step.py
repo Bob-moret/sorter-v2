@@ -75,6 +75,7 @@ def _feeder() -> tuple[PulsePerceptionFeeding, list[tuple[int, float]]]:
     feeder._moved_until = {}
     feeder._shake_owed = {}
     feeder._exit_tries = {}
+    feeder._next_had_piece = {}
     return feeder, moves
 
 
@@ -102,16 +103,34 @@ def test_the_exit_decides_only_on_a_picture_taken_after_its_last_move() -> None:
     assert moves == [(2, 2.0)]
 
 
-def test_tries_count_per_lead() -> None:
+def test_the_tries_start_again_once_the_next_channel_has_taken_a_piece() -> None:
     feeder, moves = _feeder()
     for _ in range(MAX_TRIES):
         _act(feeder, 2, Action.PRECISE, _piece(-6.0, 7), _piece(2.2, 8))
         _act(feeder, 2, Action.FREEZE, _piece(-6.0, 7), _piece(2.2, 8))
     _act(feeder, 2, Action.PRECISE, _piece(-6.0, 7), _piece(2.2, 8))
     assert moves[-1] == (2, 2.0) and len(moves) == 2 * MAX_TRIES + 1
-    # A new lead gets its own tries.
+    # The lead landed on the next channel: the piece behind it gets its own.
+    feeder._noteNextChannel(2, False)
+    feeder._noteNextChannel(2, True)
     _act(feeder, 2, Action.PRECISE, _piece(-6.0, 8), _piece(2.2, 9))
     assert moves[-1] == (2, -2.0)
+
+
+def test_a_lead_that_comes_and_goes_under_new_ids_does_not_hold_the_exit_for_good() -> None:
+    # Seen on a machine: something at the edge of the picture, deep in the
+    # opening, showed up as the lead whenever the real one neared the lip, with
+    # a new id each time. Each one was backed off as a fresh lead, and the
+    # channel turned back and forth for twelve minutes.
+    feeder, moves = _feeder()
+    for ghost_id in range(100, 100 + MAX_TRIES):
+        _act(feeder, 2, Action.PRECISE, _piece(-50.0, ghost_id), _piece(-12.0, 7))
+        assert moves[-1][1] < 0
+        feeder._noteNextChannel(2, False)
+        _act(feeder, 2, Action.PRECISE, _piece(3.0, 7), _piece(14.0, 8))
+        assert moves[-1] == (2, 2.0)
+    _act(feeder, 2, Action.PRECISE, _piece(-50.0, 999), _piece(-12.0, 7))
+    assert moves[-1] == (2, 2.0)
 
 
 def test_c3_pushes_as_before_unless_turned_on() -> None:

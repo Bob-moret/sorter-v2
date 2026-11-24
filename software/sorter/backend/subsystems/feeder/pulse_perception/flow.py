@@ -90,10 +90,12 @@ class PulsePerceptionFeeding(BaseState):
         self._drop_seen_at: dict[int, float] = {}
         # One piece in the opening at a time (exit_step.py): when each channel's
         # last move ends (wall clock, like a frame's time), the forward stroke a
-        # shake still owes, and the back-offs and shakes made for the lead.
+        # shake still owes, and the back-offs and shakes made since the next
+        # channel last took a piece.
         self._moved_until: dict[int, float] = {}
         self._shake_owed: dict[int, float] = {}
-        self._exit_tries: dict[int, tuple[int | None, int]] = {}
+        self._exit_tries: dict[int, int] = {}
+        self._next_had_piece: dict[int, bool] = {}
 
     def _cfg(self) -> PulsePerceptionConfig:
         now = time.monotonic()
@@ -275,6 +277,7 @@ class PulsePerceptionFeeding(BaseState):
             gate3 = self._gate(3, cfg)
             c4_has_piece = not self._classification_ready(cfg)
             self._landing[3].observe(c4_has_piece)
+            self._noteNextChannel(3, c4_has_piece)
             if gate3.observe(c3, now_mono):
                 self._on_ch3_dispense()
                 self._noteFall(3, gate3)
@@ -294,6 +297,7 @@ class PulsePerceptionFeeding(BaseState):
             # so we never pulse a C2 piece off the edge into a busy C3; and once
             # a piece falls, nothing more goes for a while, so C3 sees it land.
             gate2 = self._gate(2, cfg)
+            self._noteNextChannel(2, bool(c3.in_drop))
             if gate2.observe(c2, now_mono):
                 self._noteFall(2, gate2)
             action = feederChannelAction(
@@ -542,27 +546,33 @@ class PulsePerceptionFeeding(BaseState):
         pieces = getattr(state, "pieces", ()) or ()
         if not pieces:
             return ExitStep("push", push)
-        lead_id = getattr(pieces[0], "sv_bt_track_id", None)
-        tried_id, tries = self._exit_tries.get(channel, (None, 0))
-        if tried_id != lead_id:
-            tries = 0
         return exitStep(
             float(pieces[0].com_forward_to_exit_deg),
             float(pieces[1].com_forward_to_exit_deg) if len(pieces) > 1 else None,
             push,
             cfg.exit_pulse_output_deg,
             clear,
-            tries,
+            self._exit_tries.get(channel, 0),
         )
 
+    def _noteNextChannel(self, channel: int, has_piece: bool) -> None:
+        """The channel after ``channel`` took a piece: the lead is through, and
+        the next one gets its own back-offs and shakes.
+
+        The tries are not counted per lead. What the camera takes for the lead
+        can be a detection that comes and goes with a new id each time, and
+        each one would start the count again: the exit then backs off the same
+        piece for as long as it lasts, and nothing leaves the channel."""
+        if has_piece and not self._next_had_piece.get(channel, False):
+            self._exit_tries.pop(channel, None)
+        self._next_had_piece[channel] = has_piece
+
     def _noteExitStep(self, channel: int, lead, behind, step: ExitStep) -> None:
-        """Count a back-off or shake against the lead, and log every move the
-        rule made or let through to the control data, so its effect can be
-        measured."""
+        """Count a back-off or shake, and log every move the rule made or let
+        through to the control data, so its effect can be measured."""
         lead_id = getattr(lead, "sv_bt_track_id", None)
         if step.kind != "push":
-            tried_id, tries = self._exit_tries.get(channel, (None, 0))
-            self._exit_tries[channel] = (lead_id, (tries if tried_id == lead_id else 0) + 1)
+            self._exit_tries[channel] = self._exit_tries.get(channel, 0) + 1
         try:
             import control_data_store
 
