@@ -11,7 +11,8 @@ piece's center comes within ``clear_deg`` of the opening. When it cannot turn
 at all, it shakes: back a little, then forward as far, which jolts the lead and
 brings the next piece no closer. A next piece already too close is backed off
 first, if the lead stays in the opening while it does. After MAX_TRIES of these
-for one lead, or when the two are too close to part, the exit pushes as before.
+without the next channel taking a piece, or when the two are too close to part,
+the exit pushes as before.
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-# Back-offs and shakes for one lead before it is pushed off whatever follows.
+# Back-offs and shakes before the lead is pushed off whatever follows. They
+# start again once the next channel has taken a piece.
 MAX_TRIES = 4
 # A push shorter than this does nothing useful: shake instead.
 MIN_PUSH_DEG = 0.5
@@ -49,7 +51,7 @@ def exitStep(
     """The exit's next move. ``lead_deg`` and ``next_deg`` are how far short of
     the opening the lead's and the next piece's centers are (negative: in it),
     ``push_deg`` the exit move without this rule, and ``tries`` the back-offs
-    and shakes made for this lead so far."""
+    and shakes made since the next channel last took a piece."""
     if clear_deg <= 0 or next_deg is None:
         return ExitStep("push", push_deg)
     room = next_deg - clear_deg
