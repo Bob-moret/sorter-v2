@@ -11,6 +11,29 @@ from defs.known_object import PieceStage
 
 
 CHUTE_SETTLE_MS = 2000
+_settle_cache: tuple[float, int] = (0.0, CHUTE_SETTLE_MS)
+
+
+def chuteSettleMs() -> int:
+    """How long after a drop the chute stays put, so the piece has left it
+    before it turns for the next one: [chute] settle_ms in machine.toml, or
+    CHUTE_SETTLE_MS. Read at most once a second, so a change takes effect
+    without a restart."""
+    global _settle_cache
+    now = time.monotonic()
+    if now - _settle_cache[0] < 1.0:
+        return _settle_cache[1]
+    value = CHUTE_SETTLE_MS
+    try:
+        import machine_toml
+
+        raw = (machine_toml.read().get("chute") or {}).get("settle_ms")
+        if raw is not None and 200 <= int(raw) <= 5000:
+            value = int(raw)
+    except Exception:
+        pass
+    _settle_cache = (now, value)
+    return value
 MISSING_DROP_PIECE_GRACE_MS = 1500
 
 
@@ -72,7 +95,7 @@ class Sending(BaseState):
                 return None
 
         elapsed_ms = (now - self.start_time) * 1000
-        settle_ms = CHUTE_SETTLE_MS
+        settle_ms = chuteSettleMs()
         self._setOccupancyState("sending.wait_chute_settle")
         if elapsed_ms < settle_ms:
             return None
@@ -124,7 +147,7 @@ class Sending(BaseState):
 
     def _shouldReopenGate(self) -> bool:
         elapsed_since_drop = time.time() - self.start_time
-        required_s = (CHUTE_SETTLE_MS / 1000.0) + self._cooldown_s
+        required_s = (chuteSettleMs() / 1000.0) + self._cooldown_s
         if elapsed_since_drop < required_s:
             return False
         return True
