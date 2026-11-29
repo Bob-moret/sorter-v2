@@ -24,6 +24,7 @@ from .channel_clear import (
 )
 from .constants import C4_TRAVEL_SIGN
 from .context import SimpleStateMachineRev01Context
+from . import indexed as _idx
 
 LOG_TAG = "[C4-2PIECE]"
 
@@ -212,6 +213,11 @@ _STRADDLE_SETTLE_S = 1.0
 
 def _ejectPastStraddler() -> bool:
     return bool(_c4Config().get("eject_past_straddler", True))
+
+
+def _indexedConfig() -> "_idx.IndexedConfig":
+    """[c4] indexed settings (whole-pocket moves); off unless [c4] indexed = true."""
+    return _idx.configFromC4(_c4Config())
 
 
 def _overlapStandoffDeg() -> float:
@@ -672,7 +678,14 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             not state.in_drop
             and now - self._drop_clear_since >= _DROP_CLEAR_CONFIRM_S
         )
-        ready = self._phase == _Phase.WAITING and drop_clear and stopped
+        ready = (
+            self._phase == _Phase.WAITING
+            and drop_clear
+            and stopped
+            # Indexed C4 shuts the gate before a lone eject, so a piece C3 is
+            # still delivering lands on a standing platter (see _indexedGateSettled).
+            and getattr(self, "_indexed_gate_hold_at", None) is None
+        )
         self.setClassificationReady(ready, "waiting + drop clear + stopped")
         if not ready:
             self._ready_since = None
@@ -1471,6 +1484,10 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         #   2. head ready to ship           -> eject it AND stage the drop piece
         # If a head exists but is not ready yet, we wait (don't rotate a not-ready
         # piece toward the fall-off).
+        cfg = _indexedConfig()
+        if cfg.enabled:
+            self._indexedMaybeRotate(cfg)
+            return
         drop = self._dropPiece()
         if drop is None or not drop.capture_done:
             self._maybeEjectHeadAlone()
@@ -1603,6 +1620,9 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             return
         if gone_for > 0.0:
             return  # id missing (likely just dropped) — stop pushing, let it confirm
+        if getattr(self, "_indexed_rotation", False):
+            self._indexedEjectStep(target, stopped, now)
+            return
         if stopped:
             # The target's own gap to the middle of the fall-off. The channel's
             # reading is for its most forward piece, which can be another one
@@ -1672,6 +1692,9 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             self._enterPhase(_Phase.WAITING)
             return
         if not stopped:
+            return
+        if getattr(self, "_indexed_rotation", False):
+            self._indexedStageStep(now)
             return
         drop_clear = (not state.in_drop) and not any(
             tp.zone == _ZONE_DROP for tp in self._pieces.values()
@@ -1898,6 +1921,263 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         # milestone instead.
         self._phase = phase
         self._phase_started_at = time.monotonic()
+        if phase == _Phase.WAITING:
+            self._indexed_rotation = False
+
+    # ------------------------------------------------------------- indexed C4
+    #
+    # [c4] indexed = true: the platter only stops on whole pockets (see
+    # indexed.py). The floor turns with the fins, so every piece comes to rest
+    # at its landing angle plus whole pockets; each move is planned from the
+    # pieces' gaps so the piece waiting for the chute sits a safe distance
+    # short of the fall-off and the eject carries it well past it. Off, none of
+    # this runs and the flow above is unchanged.
+
+    def startOutputMove(self, output_degrees: float, speed_usteps_per_s: int) -> bool:
+        ok = super().startOutputMove(output_degrees, speed_usteps_per_s)
+        if ok:
+            # Dead-reckoned platter angle since the spoke home (which leaves a
+            # fin on its home angle), in travel degrees, as the motor really
+            # turned: each move is rounded to whole microsteps.
+            self._travel_deg = getattr(self, "_travel_deg", 0.0) + C4_TRAVEL_SIGN * self._actualOutputDeg(
+                output_degrees
+            )
+        return ok
+
+    def _actualOutputDeg(self, output_degrees: float) -> float:
+        try:
+            platter = C4FiveSectorPlatter.from_irl_config(self.irl_config)
+            per_deg = platter.output_degrees_to_motor_microsteps(3600.0) / 3600.0
+            steps = platter.output_degrees_to_motor_microsteps(output_degrees)
+            return float(steps) / per_deg if per_deg else float(output_degrees)
+        except Exception:
+            return float(output_degrees)
+
+    def _indexedGaps(self, exclude: Optional[_TrackedPiece] = None) -> list:
+        return [
+            (tp.track_id, float(tp.gap_to_exit))
+            for tp in self._pieces.values()
+            if tp is not exclude and not tp.ejected and tp.gap_to_exit is not None
+        ]
+
+    def _indexedSameBin(self, head: _TrackedPiece, other: _TrackedPiece) -> bool:
+        """Whether a piece falling with the head would land where it belongs:
+        both identified as the same part in the same colour, or both going to
+        misc anyway (a double feed's pieces, unidentified pieces)."""
+        a, b = head.known_object, other.known_object
+        if a is not None and b is not None and a.part_id is None and b.part_id is None:
+            return True
+        return bool(
+            a is not None
+            and b is not None
+            and a.part_id is not None
+            and a.part_id == b.part_id
+            and a.color_id == b.color_id
+            and b.classification_status == ClassificationStatus.classified
+        )
+
+    def _indexedResidual(self, cfg) -> float:
+        return _idx.residualDeg(getattr(self, "_travel_deg", 0.0), cfg.pitch)
+
+    def _indexedStart(self, phase: "_Phase", move: float, *, eject, stage, why: str, cfg) -> None:
+        self._indexed_rotation = True
+        self._indexed_planned = move
+        self._indexed_moved_at = None
+        self._indexed_pushed = False
+        self._indexed_gate_hold_at = None
+        self._indexed_moves = getattr(self, "_indexed_moves", 0) + 1
+        self._stage_target = stage
+        self._eject_target = eject
+        self._enterPhase(phase)
+        self._rotation_started_at = time.monotonic()
+        self._cycles.rotated(time.time(), ejecting=eject is not None)
+        self.logger.info(
+            f"{LOG_TAG} INDEXED {why}: turn {move:.1f} deg "
+            f"(platter {self._indexedResidual(cfg):+.1f} deg off its stop)"
+        )
+
+    def _indexedMaybeRotate(self, cfg) -> None:
+        now = time.monotonic()
+        if not getattr(self, "_indexed_plan_logged", False):
+            self._indexed_plan_logged = True
+            self.logger.info(f"{LOG_TAG} INDEXED on: {_idx.nominalPlan(219.0, cfg)}")
+        self._indexedMaybeCheckFins(cfg)
+        residual = self._indexedResidual(cfg)
+        drop = self._dropPiece()
+        head = self._headPiece()
+        if head is not None and not self._headReady(head):
+            self._indexed_gate_hold_at = None
+            return  # never turn a piece the chute is not aimed for toward the edge
+        if head is None:
+            self._indexed_gate_hold_at = None
+            if drop is None or not drop.capture_done or drop.gap_to_exit is None:
+                return
+            k = max(1, _idx.pocketsToReady(drop.gap_to_exit, cfg))
+            move = _idx.snappedMove(k, cfg.pitch, residual)
+            self._indexedStart(
+                _Phase.STAGING,
+                move,
+                eject=None,
+                stage=drop,
+                cfg=cfg,
+                why=f"stage track={drop.track_id} ({k} pockets, gap {drop.gap_to_exit:.0f})",
+            )
+            return
+        if drop is not None and not drop.capture_done:
+            return  # photograph it first: the eject carries it to the ready pocket
+        if drop is None and not self._indexedGateSettled(cfg, now):
+            return
+        if head.gap_to_exit is None:
+            return
+        k = _idx.pocketsToEject(head.gap_to_exit, cfg)
+        move = _idx.snappedMove(k, cfg.pitch, residual)
+        hits = [
+            tid
+            for tid in _idx.wouldReachEdge(self._indexedGaps(exclude=head), move, cfg)
+            if not self._indexedSameBin(head, self._pieces[tid])
+        ]
+        if hits and self._bucket_hold_cycles <= 0:
+            # Another piece would go over, or stop on, the edge with this turn:
+            # aim this throw at misc instead of the head's bin, so nothing falls
+            # into a bin it does not belong in.
+            self.logger.warning(
+                f"{LOG_TAG} INDEXED misc-by-neighbour: track(s) {hits} would reach the edge "
+                f"with track={head.track_id}; re-aiming this throw at misc"
+            )
+            self._holdBucket("a neighbour would fall with the ejected piece", cycles=1)
+            try:
+                self.transport.clearPieceForDistribution(head.known_object)
+            except Exception:
+                pass
+            self._unplace(head)
+            return
+        stage = drop if drop is not None and drop.capture_done else None
+        what = f"eject track={head.track_id}" + (
+            f" + stage track={stage.track_id}" if stage is not None else " alone"
+        )
+        self._indexedStart(
+            _Phase.EJECTING,
+            move,
+            eject=head,
+            stage=stage,
+            cfg=cfg,
+            why=f"{what} ({k} pockets, gap {head.gap_to_exit:.0f})",
+        )
+
+    def _indexedGateSettled(self, cfg, now: float) -> bool:
+        """A lone eject: after the head-alone wait, shut the feeder gate and let
+        any piece C3 was already delivering land before the platter turns."""
+        hold_at = getattr(self, "_indexed_gate_hold_at", None)
+        if hold_at is None:
+            since = self._ready_since if self._ready_since is not None else self._phase_started_at
+            if now - since < _headAloneAfterS():
+                return False
+            self._indexed_gate_hold_at = now
+            self.logger.info(
+                f"{LOG_TAG} INDEXED no next piece: shutting the feeder gate before a lone eject"
+            )
+            return False
+        if getattr(self, "_last_in_drop", False):
+            # A piece arrived after all: it goes with the normal eject + stage.
+            self._indexed_gate_hold_at = None
+            return False
+        return now - hold_at >= cfg.gate_settle_s
+
+    def _indexedIssuePlanned(self, now: float) -> bool:
+        planned = getattr(self, "_indexed_planned", None)
+        if planned is None:
+            return False
+        self._indexed_planned = None
+        self._indexed_moved_at = now
+        self.startOutputMove(C4_TRAVEL_SIGN * planned, self.ctx.config.discharge_speed_usteps_per_s)
+        return True
+
+    def _indexedMoveDone(self, now: float) -> bool:
+        """The planned move has run: the platter was seen turning after it was
+        sent (or 2 s passed, for a move too short to be seen) and stands still."""
+        moved_at = getattr(self, "_indexed_moved_at", None)
+        if moved_at is None:
+            return False
+        return self._turned_at > moved_at or now - moved_at >= 2.0
+
+    def _indexedEjectStep(self, target: _TrackedPiece, stopped: bool, now: float) -> None:
+        if not stopped:
+            return
+        if self._indexedIssuePlanned(now) or not self._indexedMoveDone(now):
+            return
+        if getattr(self, "_indexed_pushed", False) or now - self._turned_at < 0.7:
+            return
+        # The turn is done and the piece is still on the channel: one pocket
+        # more, unless that would bring another piece to the edge (then the
+        # eject timeout commits it).
+        cfg = _indexedConfig()
+        move = _idx.snappedMove(1, cfg.pitch, self._indexedResidual(cfg))
+        self._indexed_pushed = True
+        if _idx.wouldReachEdge(self._indexedGaps(exclude=target), move, cfg):
+            self.logger.warning(
+                f"{LOG_TAG} INDEXED track={target.track_id} still on the channel; one pocket more "
+                f"would bring another piece to the edge, waiting for the eject timeout"
+            )
+            return
+        self.logger.info(
+            f"{LOG_TAG} INDEXED track={target.track_id} still on the channel: one pocket more"
+        )
+        self._indexed_moved_at = now
+        self.startOutputMove(C4_TRAVEL_SIGN * move, self.ctx.config.discharge_speed_usteps_per_s)
+
+    def _indexedStageStep(self, now: float) -> None:
+        if self._indexedIssuePlanned(now) or not self._indexedMoveDone(now):
+            return
+        took = now - self._rotation_started_at
+        self.logger.info(f"{LOG_TAG} INDEXED stop after {took:.2f} s")
+        if self._stage_target is not None:
+            self._cycles.staged(time.time())
+        self._stage_target = None
+        self._enterPhase(_Phase.WAITING)
+
+    def _indexedMaybeCheckFins(self, cfg) -> None:
+        """Every ``fin_check_every`` indexed moves, measure the fins with the
+        camera (off-thread) and log how far they stand from where the count of
+        moves says they should. Logged only: nothing is corrected yet."""
+        every = cfg.fin_check_every
+        n = getattr(self, "_indexed_moves", 0)
+        if every <= 0 or n == 0 or n % every or getattr(self, "_indexed_fin_checked_at", -1) == n:
+            return
+        self._indexed_fin_checked_at = n
+        deps = getattr(self, "_deps", ())
+        vision = deps[5] if len(deps) > 5 else None
+        if vision is None:
+            return
+        residual = self._indexedResidual(cfg)
+
+        def work() -> None:
+            try:
+                got = _idx.measureFinAngle(vision)
+            except Exception as exc:
+                self.logger.warning(f"{LOG_TAG} INDEXED fin check failed: {exc}")
+                return
+            if got is None:
+                self.logger.info(f"{LOG_TAG} INDEXED fin check: detector unsure, skipped")
+                return
+            angle, prominence = got
+            base = getattr(self, "_indexed_fin_base", None)
+            if base is None:
+                self._indexed_fin_base = (angle, residual)
+                self.logger.info(
+                    f"{LOG_TAG} INDEXED fin check: baseline fin angle {angle:.2f} "
+                    f"(prominence {prominence:.2f}, after {n} moves)"
+                )
+                return
+            drift = _idx.residualDeg(angle - base[0], cfg.pitch)
+            self.logger.info(
+                f"{LOG_TAG} INDEXED fin check: fin angle {angle:.2f}, {drift:+.2f} deg from the "
+                f"baseline after {n} moves (dead reckoning {residual - base[1]:+.2f}, "
+                f"prominence {prominence:.2f})"
+            )
+
+        import threading
+
+        threading.Thread(target=work, name="c4-fin-check", daemon=True).start()
 
     # ------------------------------------------------------------------ helpers
 
