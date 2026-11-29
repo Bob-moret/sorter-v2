@@ -118,8 +118,9 @@ def _channel(monkeypatch, cfg: idx.IndexedConfig = CFG, head_alone: float = 2.0)
     ch._travel_deg = 0.0
     moves: list[float] = []
 
-    def move(deg, speed):
+    def move(deg, speed, acceleration=None):
         moves.append(round(deg, 2))
+        ch._last_move = (speed, acceleration)
         ch._travel_deg += C4_TRAVEL_SIGN * deg
         return True
 
@@ -240,3 +241,47 @@ def test_off_by_default_the_old_rotation_runs(monkeypatch) -> None:
     ch._maybeEjectHeadAlone = lambda: None
     ch._maybeStartRotation()
     assert called == []
+
+
+def test_an_indexed_move_uses_the_indexed_acceleration_and_a_fresh_speed(monkeypatch) -> None:
+    cfg = idx.IndexedConfig(enabled=True, accel=20000)
+    ch, moves = _channel(monkeypatch, cfg=cfg)
+    monkeypatch.setattr(two_piece, "_dischargeSpeed", lambda fallback: 7500)
+    _piece(ch, 1, zone=two_piece._ZONE_DROP, gap=219.0)
+    ch._indexedMaybeRotate(cfg)
+    _run_planned(ch)
+    assert ch._last_move == (7500, 20000)
+
+
+def test_relink_reach_covers_an_indexed_move(monkeypatch) -> None:
+    monkeypatch.setattr(two_piece, "_indexedConfig", lambda: idx.IndexedConfig(enabled=True))
+    assert two_piece._relinkTurnedDeg() >= 144.0
+    monkeypatch.setattr(two_piece, "_indexedConfig", lambda: idx.IndexedConfig(enabled=False))
+    assert two_piece._relinkTurnedDeg() == two_piece._RELINK_TURNED_DEG
+
+
+def test_after_the_stop_a_stranger_near_the_edge_sends_the_next_throw_to_misc(monkeypatch) -> None:
+    ch, moves = _channel(monkeypatch)
+    head = _piece(ch, 1, zone=two_piece._ZONE_PRECISE, gap=75.0, placed=True, part="3001")
+    _piece(ch, 2, zone=two_piece._ZONE_PRECISE, gap=6.0, part="3003")
+    # The stranger is the most forward piece, so it is the head: make it ejected
+    # to look at the case of a piece beside the head instead.
+    ch._pieces[2].gap_to_exit = 6.0
+    ch._headPiece = lambda: head
+    ch._indexedEdgeCheck()
+    assert ch._bucket_hold_cycles == 1 and not head.placed
+
+
+def test_after_the_stop_nothing_happens_when_only_the_head_is_near_the_edge(monkeypatch) -> None:
+    ch, moves = _channel(monkeypatch)
+    head = _piece(ch, 1, zone=two_piece._ZONE_PRECISE, gap=6.0, placed=True)
+    _piece(ch, 2, zone=two_piece._ZONE_PRECISE, gap=75.0)
+    ch._headPiece = lambda: head
+    ch._indexedEdgeCheck()
+    assert ch._bucket_hold_cycles == 0 and head.placed
+
+
+def test_config_reads_accel_and_relink() -> None:
+    cfg = idx.configFromC4({"indexed": True, "indexed_accel": 20000, "indexed_relink_deg": 170})
+    assert cfg.accel == 20000 and cfg.relink_deg == 170.0
+    assert idx.configFromC4({}).accel == 10000

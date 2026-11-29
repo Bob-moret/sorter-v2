@@ -1,3 +1,4 @@
+import math
 import time
 from collections import Counter, deque
 from enum import Enum
@@ -218,6 +219,48 @@ def _ejectPastStraddler() -> bool:
 def _indexedConfig() -> "_idx.IndexedConfig":
     """[c4] indexed settings (whole-pocket moves); off unless [c4] indexed = true."""
     return _idx.configFromC4(_c4Config())
+
+
+def _relinkTurnedDeg() -> float:
+    """How far a lost piece may have been carried when the channel turned.
+    An indexed move is two whole pockets (144 deg with 5 fins), beyond the
+    normal _RELINK_TURNED_DEG, so a piece the tracker re-ids during it could
+    otherwise never be handed to its new id."""
+    cfg = _indexedConfig()
+    if cfg.enabled:
+        return max(_RELINK_TURNED_DEG, cfg.relink_deg)
+    return _RELINK_TURNED_DEG
+
+
+_speed_cache: tuple[float, Optional[int]] = (0.0, None)
+
+
+def _dischargeSpeed(fallback: int) -> int:
+    """[classification_channel_rev01] discharge_speed_usteps_per_s, read fresh
+    (at most once a second): the channel's own config is loaded once at start,
+    so a tuning change would otherwise wait for a restart."""
+    global _speed_cache
+    now = time.monotonic()
+    if now - _speed_cache[0] < 1.0 and _speed_cache[1] is not None:
+        return _speed_cache[1]
+    value: Optional[int] = None
+    try:
+        from toml_config import getClassificationChannelRev01Config
+
+        from .rev01_config import configFromDict
+
+        value = int(configFromDict(getClassificationChannelRev01Config()).discharge_speed_usteps_per_s)
+    except Exception:
+        value = None
+    _speed_cache = (now, value)
+    return value if value else int(fallback)
+
+
+def _fmtBox(bbox) -> str:
+    try:
+        return "(" + ",".join(str(int(v)) for v in list(bbox)[:4]) + ")"
+    except Exception:
+        return "-"
 
 
 def _overlapStandoffDeg() -> float:
@@ -848,7 +891,8 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 self.logger.info(
                     f"{LOG_TAG} [relink-debug] lost track={tid} zone={tp.zone} "
                     f"gap={_fmtDeg(tp.gap_to_exit)} placed={tp.placed} phase={self._phase.value} "
-                    f"turned_ago={_fmtAgo(now, self._turned_at)} unseen_for={now - tp.last_seen:.2f}s; "
+                    f"turned_ago={_fmtAgo(now, self._turned_at)} unseen_for={now - tp.last_seen:.2f}s "
+                    f"bbox={_fmtBox(tp.bbox)} image_angle={_fmtDeg(self._imageAngle(tp.bbox))}; "
                     f"no successor: {why or ['no other ids on the channel']}"
                 )
             # A piece already handed to distribution has a terminal status, so
@@ -942,7 +986,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                         why.append(f"t{cand.track_id}: in drop zone, lost piece was not")
                     continue  # pieces never go back into the drop zone
                 moved = lost_gap - float(cand.gap_to_exit)
-                reach = _RELINK_TURNED_DEG if turned else _RELINK_STILL_DEG
+                reach = _relinkTurnedDeg() if turned else _RELINK_STILL_DEG
                 if moved < -_RELINK_STILL_DEG or moved > reach:
                     if why is not None:
                         why.append(
@@ -1933,8 +1977,13 @@ class TwoPieceClassificationChannel(Rev01BaseState):
     # short of the fall-off and the eject carries it well past it. Off, none of
     # this runs and the flow above is unchanged.
 
-    def startOutputMove(self, output_degrees: float, speed_usteps_per_s: int) -> bool:
-        ok = super().startOutputMove(output_degrees, speed_usteps_per_s)
+    def startOutputMove(
+        self, output_degrees: float, speed_usteps_per_s: int, acceleration: Optional[int] = None
+    ) -> bool:
+        if acceleration is None:
+            ok = super().startOutputMove(output_degrees, speed_usteps_per_s)
+        else:
+            ok = self._startOutputMoveWithAccel(output_degrees, speed_usteps_per_s, int(acceleration))
         if ok:
             # Dead-reckoned platter angle since the spoke home (which leaves a
             # fin on its home angle), in travel degrees, as the motor really
@@ -1943,6 +1992,46 @@ class TwoPieceClassificationChannel(Rev01BaseState):
                 output_degrees
             )
         return ok
+
+    def _startOutputMoveWithAccel(self, output_degrees: float, speed: int, acceleration: int) -> bool:
+        """startOutputMove with this move's own acceleration (an indexed move)."""
+        stepper = getattr(self.irl, "carousel_stepper", None)
+        if stepper is None:
+            self.logger.error(f"{LOG_TAG} carousel_stepper missing — cannot move")
+            return False
+        try:
+            stepper.set_speed_limits(16, max(16, int(speed)))
+        except Exception as exc:
+            self.logger.warning(f"{LOG_TAG} set_speed_limits failed: {exc}")
+        try:
+            platter = C4FiveSectorPlatter.from_irl_config(self.irl_config)
+            steps = platter.output_degrees_to_motor_microsteps(output_degrees)
+            ok = bool(stepper.move_steps(int(steps), acceleration=acceleration))
+        except Exception as exc:
+            self.logger.error(f"{LOG_TAG} indexed move failed: {exc}")
+            return False
+        if not ok:
+            self.logger.error(f"{LOG_TAG} move not acknowledged")
+        return ok
+
+    def _imageAngle(self, bbox) -> Optional[float]:
+        """Where a box sits around the channel centre, in image degrees."""
+        try:
+            channel = self.gc.perception_service.channels().get(4)
+            cx, cy = channel.center
+            x = (float(bbox[0]) + float(bbox[2])) / 2.0
+            y = (float(bbox[1]) + float(bbox[3])) / 2.0
+            return math.degrees(math.atan2(y - cy, x - cx)) % 360.0
+        except Exception:
+            return None
+
+    def _indexedMove(self, move: float) -> None:
+        cfg = _indexedConfig()
+        self.startOutputMove(
+            C4_TRAVEL_SIGN * move,
+            _dischargeSpeed(self.ctx.config.discharge_speed_usteps_per_s),
+            acceleration=cfg.accel,
+        )
 
     def _actualOutputDeg(self, output_degrees: float) -> float:
         try:
@@ -2089,7 +2178,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             return False
         self._indexed_planned = None
         self._indexed_moved_at = now
-        self.startOutputMove(C4_TRAVEL_SIGN * planned, self.ctx.config.discharge_speed_usteps_per_s)
+        self._indexedMove(planned)
         return True
 
     def _indexedMoveDone(self, now: float) -> bool:
@@ -2123,7 +2212,7 @@ class TwoPieceClassificationChannel(Rev01BaseState):
             f"{LOG_TAG} INDEXED track={target.track_id} still on the channel: one pocket more"
         )
         self._indexed_moved_at = now
-        self.startOutputMove(C4_TRAVEL_SIGN * move, self.ctx.config.discharge_speed_usteps_per_s)
+        self._indexedMove(move)
 
     def _indexedStageStep(self, now: float) -> None:
         if self._indexedIssuePlanned(now) or not self._indexedMoveDone(now):
@@ -2133,7 +2222,42 @@ class TwoPieceClassificationChannel(Rev01BaseState):
         if self._stage_target is not None:
             self._cycles.staged(time.time())
         self._stage_target = None
+        self._indexedEdgeCheck()
         self._enterPhase(_Phase.WAITING)
+
+    def _indexedEdgeCheck(self) -> None:
+        """After a turn: a piece other than the head that now rests closer than
+        safe_deg to the fall-off came in unplanned (a late landing, a bounce, an
+        id the tracker swapped during the turn). It may fall with the next
+        throw, so that throw goes to misc unless both belong in the same bin."""
+        if self._bucket_hold_cycles > 0:
+            return
+        cfg = _indexedConfig()
+        head = self._headPiece()
+        if head is None:
+            return
+        risky = [
+            tp.track_id
+            for tp in self._pieces.values()
+            if tp is not head
+            and not tp.ejected
+            and tp.gap_to_exit is not None
+            and float(tp.gap_to_exit) < cfg.safe_deg
+            and not self._indexedSameBin(head, tp)
+        ]
+        if not risky:
+            return
+        self.logger.warning(
+            f"{LOG_TAG} INDEXED misc-by-neighbour after the stop: track(s) {risky} rest near the "
+            f"edge beside head track={head.track_id}; its throw goes to misc"
+        )
+        self._holdBucket("a piece rests near the edge beside the head", cycles=1)
+        if head.placed:
+            try:
+                self.transport.clearPieceForDistribution(head.known_object)
+            except Exception:
+                pass
+            self._unplace(head)
 
     def _indexedMaybeCheckFins(self, cfg) -> None:
         """Every ``fin_check_every`` indexed moves, measure the fins with the

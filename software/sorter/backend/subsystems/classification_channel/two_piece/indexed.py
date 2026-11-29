@@ -34,6 +34,12 @@ DEFAULT_MIN_EJECT_POCKETS = 2
 DEFAULT_GATE_SETTLE_S = 1.0
 # Re-measure the fins with the camera every this many indexed moves.
 DEFAULT_FIN_CHECK_EVERY = 25
+# A lost piece may be handed to a new id this far along after a turn (an
+# indexed move is two pockets, 144 deg with 5 fins).
+DEFAULT_RELINK_DEG = 160.0
+# Acceleration of an indexed move; 10000 is the firmware default, so leaving
+# it unset changes nothing.
+DEFAULT_ACCEL = 10000
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,8 @@ class IndexedConfig:
     min_eject_pockets: int = DEFAULT_MIN_EJECT_POCKETS
     gate_settle_s: float = DEFAULT_GATE_SETTLE_S
     fin_check_every: int = DEFAULT_FIN_CHECK_EVERY
+    relink_deg: float = DEFAULT_RELINK_DEG
+    accel: int = DEFAULT_ACCEL
 
     @property
     def pitch(self) -> float:
@@ -68,6 +76,8 @@ def configFromC4(c4: dict) -> IndexedConfig:
         min_eject_pockets=num("indexed_step_pockets", DEFAULT_MIN_EJECT_POCKETS, 1, 4, int),
         gate_settle_s=num("indexed_gate_settle_s", DEFAULT_GATE_SETTLE_S, 0.2, 5.0),
         fin_check_every=num("indexed_fin_check_every", DEFAULT_FIN_CHECK_EVERY, 0, 1000, int),
+        relink_deg=num("indexed_relink_deg", DEFAULT_RELINK_DEG, 60.0, 300.0),
+        accel=num("indexed_accel", DEFAULT_ACCEL, 1000, 40000, int),
     )
 
 
